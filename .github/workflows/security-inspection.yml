@@ -46,7 +46,7 @@ concurrency:
 jobs:
   find:
     name: Find pull requests to inspect
-    if: github.ref == 'refs/heads/main' && vars.SECURITY_GATE_APP_ID != ''
+    if: vars.SECURITY_GATE_APP_ID != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
