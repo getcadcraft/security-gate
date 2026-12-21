@@ -1,0 +1,50 @@
+{
+  "owner": "getcadcraft",
+  "check_name": "Security inspection",
+  "repositories": [
+    ".github",
+    "addons",
+    "bim-project-bundle",
+    "bimcraft",
+    "cadcraft",
+    "cadcraft-cpp",
+    "civilcraft",
+    "desktop-shell",
+    "detailcraft",
+    "examples",
+    "homebrew-tap",
+    "language-packs",
+    "library",
+    "markupcraft",
+    "mcp",
+    "modelcraft",
+    "partcraft",
+    "ports",
+    "security-gate",
+    "studio",
+    "takeoffcraft"
+  ],
+  "acknowledgers": [
+    {
+      "login": "ddgconsultant",
+      "id": 508228
+    }
+  ],
+  "extra_protected": {
+    "security-gate": [
+      [
+        "the security gate itself",
+        "."
+      ]
+    ],
+    "homebrew-tap": [
+      [
+        "what Homebrew installs",
+        "\\.rb$"
+      ]
+    ]
+  },
+  "max_patch_bytes": 20000000,
+  "max_changed_paths": 5000,
+  "per_pr_timeout_seconds": 300
+}

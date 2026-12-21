@@ -1,0 +1,12 @@
+# Paths a pull request may not change without the owner reading it. One per line: label<TAB>regular expression.
+# The expression is matched (case-insensitive, anywhere in the path) against every path the pull request adds,
+# changes, deletes or renames. Read by gate/pr_inspect.py in getcadcraft/security-gate, never from the pull request.
+security gate, CI or code owners	^\.github/
+security gate, CI or code owners	(^|/)CODEOWNERS$
+build or test runner	^devshell/(fetch-vendor|test|serve|edition)\.
+build or test runner	^devshell/(vendor|app)\.json$
+build or test runner	(^|/)(Cargo\.(toml|lock)|build\.rs|CMakeLists\.txt|[^/]*\.cmake|Makefile|[^/]*\.mk|pyproject\.toml|setup\.(py|cfg)|Gemfile(\.lock)?|tauri\.conf\.json|[^/]*\.gradle(\.kts)?|[^/]*\.pbxproj)$
+dependencies	(^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|\.npmrc|\.yarnrc(\.yml)?)$
+dependencies	(^|/)requirements[^/]*\.txt$
+git behaviour	(^|/)\.git(modules|attributes)$
+executable or native code	\.(sh|bash|zsh|bat|ps1|cmd|com|exe|msi|dll|so|dylib|node|wasm|jar|app|dmg|pkg|deb|rpm|apk|ipa)$

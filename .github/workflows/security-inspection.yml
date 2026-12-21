@@ -1,0 +1,94 @@
+# Security inspection: the trusted half of CadCraft's security gate (README.md).
+#
+# Every ten minutes it looks at the open pull requests of the organization's public repositories (gate/config.json),
+# reads each new head commit as text, and reports a check run named "Security inspection" on it. The check run is
+# created by the security-gate GitHub App, and each repository's ruleset accepts that check from that app only.
+#
+# This file and gate/ live here, in a repository of their own. A pull request to cadcraft, bimcraft or any other
+# repository cannot edit, delete or replace them. Nothing from a pull request is checked out, built or run.
+#
+# Keep it that way: no pull request event as a trigger, no checkout of a pull request's commit, no cache, no
+# downloaded artifact, no secret. The app token is issued by GitHub to this file on main only (the app's trust
+# policy "security-gate-inspection-main"); there is no stored key.
+name: Security inspection
+
+on:
+  schedule:
+    - cron: '4,14,24,34,44,54 * * * *'
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Only this repository (name without the owner; empty: all)'
+        required: false
+        type: string
+      pr:
+        description: 'Only this pull request number (empty: every open one)'
+        required: false
+        type: string
+      force:
+        description: 'Inspect again even where the commit already has a verdict'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: security-inspection
+  cancel-in-progress: false
+
+jobs:
+  find:
+    name: Find pull requests to inspect
+    if: github.ref == 'refs/heads/main' && vars.SECURITY_GATE_APP_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      prs: ${{ steps.find.outputs.prs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SECURITY_GATE_APP_ID: ${{ vars.SECURITY_GATE_APP_ID }}
+          ONLY_REPO: ${{ inputs.repo }}
+          ONLY_PR: ${{ inputs.pr }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "${ONLY_REPO:-}" =~ ^[A-Za-z0-9_.-]+$ ]]; then args+=(--repo "$ONLY_REPO"); fi
+          if [[ "${ONLY_PR:-}" =~ ^[0-9]+$ ]]; then args+=(--pr "$ONLY_PR"); fi
+          if [[ "${FORCE:-}" == "true" ]]; then args+=(--force); fi
+          python3 gate/pr_inspect.py find "${args[@]}"
+
+  inspect:
+    name: Inspect and report
+    needs: find
+    if: always() && needs.find.result != 'skipped' && needs.find.outputs.prs != '' && needs.find.outputs.prs != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write        # to ask GitHub for the security-gate app's token; there is no stored key
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Token for the security-gate app
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.SECURITY_GATE_CLIENT_ID }}
+          owner: ${{ github.repository_owner }}
+          permission-checks: write
+          permission-pull-requests: read
+      - name: Inspect
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PRS: ${{ needs.find.outputs.prs }}
+        run: python3 gate/pr_inspect.py run --prs "$PRS"
