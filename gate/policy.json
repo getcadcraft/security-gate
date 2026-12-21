@@ -1,5 +1,5 @@
 {
-  "policy_version": "2026-12-21.1",
+  "policy_version": "2026-12-21.2",
   "notes": "Read by gate/analyze.py from the default branch of getcadcraft/security-gate only. Every severity below is a decision about what a person must read; none of these says a change is malicious.",
   "reference_hosts": [
     "w3.org",
@@ -30,7 +30,12 @@
     "rubygems.org",
     "=localhost",
     "=127.0.0.1",
-    "=::1"
+    "=::1",
+    "collada.org",
+    "buildingsmart.org",
+    "khronos.org",
+    "xmlsoap.org",
+    "oasis-open.org"
   ],
   "first_party_hosts": [
     "getcadcraft.com",
@@ -121,7 +126,6 @@
     "home",
     "corp",
     "onion",
-    "invalid",
     "localdomain"
   ],
   "vendored_path": "(^|/)(vendor|vendors|third[_-]?party|node_modules|external|bower_components|deps)/|\\.min\\.(js|css|mjs)$|(^|/)lib/[^/]*\\.min\\.|-min\\.(js|css)$|\\.(wasm|map)$",

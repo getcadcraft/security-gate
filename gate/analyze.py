@@ -205,9 +205,11 @@ NET_CALL_RE = re.compile(r'(?<![\w$.])fetch\s*\(|\.sendBeacon\s*\(|\bnew\s+(?:XM
 IMPORT_URL_RE = re.compile(r'\bimport\s*\(\s*[\'"`]https?:|\bfrom\s+[\'"]https?:')
 NODE_NET_RE = re.compile(r'\b(?:require\s*\(\s*|from\s+|import\s*\(\s*)[\'"](?:node:)?(https?|net|tls|dgram|dns|http2|inspector|cluster)[\'"]')
 NODE_EXEC_RE = re.compile(r'\b(?:require\s*\(\s*|from\s+|import\s*\(\s*)[\'"](?:node:)?(child_process|vm|worker_threads)[\'"]')
+IPV6_VALUE_RE = re.compile(r'''(?<![\w:])\[?((?:[0-9a-f]{1,4}:){2,7}(?:[0-9a-f]{1,4})?|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4})\]?(?![\w:])''', re.I)
+ADDR_WORD_RE = re.compile(r'\b(?:host|hostname|addr|address|ip|server|endpoint|url|uri|remote|proxy|connect|dest|destination|target|peer|gateway|origin|socket)\w*\b', re.I)
 SRC_USE_RE = re.compile(r'\.(?:src|href|action|data|srcdoc)\s*=(?!=)|\bsetAttribute\s*\(\s*,|\bwindow\.open\s*\(|\blocation(?:\.href|\.assign|\.replace)?\s*(?:=(?!=)|\()|\bnew\s+(?:Image|Audio|Worker)\s*\(|\bimport\s*\(|\bnavigator\.sendBeacon\s*\(')
-EXEC_CALL_RE = re.compile(r'(?<![\w$.])(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\s*\(')
-EVAL_RE = re.compile(r'(?<![\w$.])eval\s*\(|\bnew\s+Function\b|(?<![\w$.])Function\s*\(')
+EXEC_CALL_RE = re.compile(r'(?<![\w$.:])(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)\s*\(')
+EVAL_RE = re.compile(r'(?<!\bfn\s)(?<!\bdef\s)(?<!\bfunction\s)(?<![\w$.:])eval\s*\(|\bnew\s+Function\b|(?<![\w$.])Function\s*\(')
 TIMER_END_RE = re.compile(r'(?<![\w$.])set(?:Timeout|Interval)\s*\(\s*$')
 DECODE_RE = re.compile(r'(?<![\w$.])atob\s*\(|Buffer\.from\([^)]{0,200},\s*[\'"]base64|String\.fromCharCode|\\x[0-9a-fA-F]{2}\\x[0-9a-fA-F]{2}\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}\\u[0-9a-fA-F]{4}\\u[0-9a-fA-F]{4}')
 HTML_SINK_RE = re.compile(r'\.(?:innerHTML|outerHTML)\s*[+]?=|\binsertAdjacentHTML\s*\(|\bdocument\.write(?:ln)?\s*\(')
@@ -257,17 +259,19 @@ def host_of(authority):
 
 
 def _suffix_match(host_path, entries):
+    """host_path is "host" or "host/path". An entry is `host` (that host and its subdomains), `=host` (exactly that host,
+    and www.), or `host/prefix` (that host and a path starting with that prefix, at a path boundary)."""
     h = host_path.lower()
+    host = h.split('/', 1)[0]
     for e in entries:
         e = e.lower()
         if e.startswith('='):
-            if h in (e[1:], 'www.' + e[1:]):
+            if host in (e[1:], 'www.' + e[1:]):
                 return True
-            continue
-        if '/' in e:
-            if h.startswith(e) or h.startswith(e.replace('github.com/', 'github.com/', 1)):
+        elif '/' in e:
+            if h == e or h.startswith(e.rstrip('/') + '/'):
                 return True
-        elif h == e or h.endswith('.' + e):
+        elif host == e or host.endswith('.' + e):
             return True
     return False
 
@@ -279,6 +283,10 @@ def classify_host(host, rest, policy):
         return 'reference'
     if _suffix_match(hp, policy['first_party_hosts']):
         return 'first-party'
+    if host.rsplit('.', 1)[-1] in ('invalid', 'test', 'example') and '.' in host:
+        return 'reference'
+    if '.' not in host and ':' not in host and not host.startswith('[') and not re.match(r'^\d+$', host) and host not in ('localhost',):
+        return 'private'        # a single-label name ("http://x") reaches nothing on the internet
     if host in ('localhost', '::1') or host.endswith('.localhost') or re.match(r'^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)', host) or host.rsplit('.', 1)[-1] in policy['private_tlds']:
         return 'private'
     return 'remote'
@@ -322,11 +330,20 @@ def analyze_line(line, lang, origin, state, policy, path=''):
                 out += _url_finding(m.group(1).lower(), m.group(2), ctx, lang, origin, code_text, policy)
             for m in IPV4_RE.finditer(chunk):
                 out += _ip_finding(m.group(1), ctx, lang, code_text, policy, chunk, m.start())
+            if ctx == 'string' and codeish:
+                for m in IPV6_VALUE_RE.finditer(chunk):
+                    v6 = m.group(1)
+                    if re.search(r'[0-9]', v6) and v6.count(':') >= 3 and not v6.lower().startswith(('fe80', '::1')) and (chunk.strip(' \'"`') == m.group(0).strip() or ADDR_WORD_RE.search(code_text) or _uses_remote(code_text)):
+                        out.append(_mk('high' if _uses_remote(code_text) else 'review', 'remote address', m.group(0), ctx, note='ipv6'))
             for m in SSH_RE.finditer(chunk):
                 if ctx == 'string' and codeish:
                     out.append(_mk('review', 'remote address', m.group(0), ctx, note='ssh/scp style address'))
             if ctx == 'string' and codeish and (JS_URI_RE.search(chunk) or DATA_URI_RE.search(chunk)):
-                out.append(_mk('high' if NET_CALL_RE.search(code_text) or HTML_SINK_RE.search(code_text) else 'review', 'script URL', chunk[:160], ctx))
+                sev = 'high' if NET_CALL_RE.search(code_text) or HTML_SINK_RE.search(code_text) else 'review'
+                # a test's own module stub (data:text/javascript,export const x=...) that reaches nowhere: informational
+                if origin == 'tests' and DATA_URI_RE.search(chunk) and not JS_URI_RE.search(chunk) and not re.search(r'://|\b(?:eval|fetch|XMLHttpRequest|WebSocket|Function|import)\s*\(', chunk):
+                    sev = 'info'
+                out.append(_mk(sev, 'script URL', chunk[:160], ctx))
             if ctx == 'string' and lang in ('js', 'c', 'py', 'sh', 'workflow', 'other', 'yaml', 'html'):
                 out += _bare_host(chunk, ctx, code_text, policy)
             if len(chunk) >= 200 and ctx == 'string' and BASE64_RE.search(chunk):
@@ -368,7 +385,7 @@ def _url_finding(scheme, authority, ctx, lang, origin, code_text, policy):
     if kind == 'private':
         return [_mk('review' if used else 'info', 'remote address', text, ctx)]
     if kind == 'first-party':
-        return [_mk('review', 'remote address', text, ctx)]
+        return [_mk('review' if used else 'info', 'remote address', text, ctx)]
     # a remote host named in executable code
     if scheme in ('ssh', 'git', 'smb', 'nfs', 'rsync', 'telnet', 'redis', 'rediss', 'mongodb', 'mysql', 'postgres', 'postgresql', 'amqp', 'amqps', 'mqtt', 'mqtts', 'gopher', 'tftp', 'ldap', 'ldaps'):
         return [_mk('high' if used else 'review', 'remote address', text, ctx)]
@@ -385,7 +402,17 @@ def _ip_finding(ip, ctx, lang, code_text, policy, chunk, pos):
     if re.search(r'(version|ver|v|release|build)\W{0,3}$', before):
         return [_mk('info', 'remote address', ip, ctx)]
     used = _uses_remote(code_text)
-    return [_mk('high' if used else 'review', 'remote address', ip, ctx)]
+    if used:
+        return [_mk('high', 'remote address', ip, ctx)]
+    # Not used for a request. A dotted quad inside running text ("see 6.6.4.5 for details", a section number) is not an
+    # address. It is one when it stands alone as a value, has a port, or follows a scheme separator or a user@.
+    end = pos + len(ip)
+    after = chunk[end:end + 6]
+    stands_alone = (pos == 0 or chunk[pos - 1] in '\'"`') and (not after or after[0] in '\'"`')
+    named = bool(ADDR_WORD_RE.search(code_text))
+    if re.match(r':\d{1,5}\b', after) or re.search(r'(//|@)$', chunk[max(0, pos - 2):pos]) or (stands_alone and named):
+        return [_mk('review', 'remote address', ip, ctx)]
+    return [_mk('info', 'remote address', ip, ctx, note='dotted number in text')]
 
 
 def _bare_host(chunk, ctx, code_text, policy):
@@ -578,8 +605,14 @@ def dependency_findings(lines, policy):
             s = text.strip()
             if re.match(r'^(-e\s+)?(git\+|hg\+|svn\+|https?://|file:)', s) or re.match(r'^--(extra-)?index-url|^--find-links|^--trusted-host', s):
                 out.append(Finding('rule', 'remote dependency', path, n, s[:160], 'high', 'data'))
-        elif base in ('cargo.toml',) and re.search(r'\b(git|path)\s*=', text):
-            out.append(Finding('rule', 'remote dependency', path, n, text.strip()[:160], 'high', 'data'))
+        elif base in ('cargo.toml',):
+            if re.search(r'\bgit\s*=', text):
+                out.append(Finding('rule', 'remote dependency', path, n, text.strip()[:160], 'high', 'data'))
+            else:
+                pm = re.search(r'\bpath\s*=\s*"([^"]*)"', text)
+                if pm:    # a path inside the repository is local; one that leaves it is not
+                    outside = pm.group(1).startswith(('/', '~')) or '..' in pm.group(1).split('/') or re.match(r'^[A-Za-z]:', pm.group(1))
+                    out.append(Finding('rule', 'remote dependency', path, n, text.strip()[:160], 'review' if outside else 'info', 'data'))
         elif base in ('gemfile',) and re.search(r'\b(git|github|path)\s*[:=]', text):
             out.append(Finding('rule', 'remote dependency', path, n, text.strip()[:160], 'high', 'data'))
     return out
