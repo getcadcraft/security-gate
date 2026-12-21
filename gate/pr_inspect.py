@@ -32,7 +32,12 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+import time
+import hashlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import analyze  # noqa: E402
+from analyze import Finding, RANK  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
@@ -42,6 +47,8 @@ HUNK_RE = re.compile(rb'^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 # The only conclusions this program may post. "neutral" and "skipped" satisfy a required check on GitHub, so they
 # are never used: anything that is not a clean pass is a failure.
 CONCLUSIONS = ('success', 'failure')
+STAMP = hashlib.sha1((analyze.ENGINE_VERSION + analyze.load_policy()['digest']).encode()).hexdigest()[:8]   # engine + policy: a change re-inspects everything
+ACK_TOKEN = 'gate-ack:'
 
 
 class InspectionError(Exception):
@@ -56,7 +63,7 @@ class Stale(Exception):
 # Configuration, read from this folder (default branch) only
 # ---------------------------------------------------------------------------------------------------------------
 
-def load_tsv(path):
+def load_tsv(path, allow_empty=False):
     out = []
     with open(path, encoding='utf-8') as f:
         for n, line in enumerate(f, 1):
@@ -67,7 +74,7 @@ def load_tsv(path):
                 raise InspectionError(f'{os.path.basename(path)} line {n}: expected name<TAB>pattern')
             name, pat = line.split('\t', 1)
             out.append((name.strip(), pat))
-    if not out:
+    if not out and not allow_empty:
         raise InspectionError(f'{os.path.basename(path)} has no rules')
     return out
 
@@ -75,7 +82,7 @@ def load_tsv(path):
 def load_config(folder=HERE):
     with open(os.path.join(folder, 'config.json'), encoding='utf-8') as f:
         cfg = json.load(f)
-    cfg['rules'] = load_tsv(os.path.join(folder, 'rules.tsv'))
+    cfg['policy'] = analyze.load_policy(folder)
     cfg['protected'] = [(label, re.compile(pat, re.I)) for label, pat in load_tsv(os.path.join(folder, 'protected-paths.tsv'))]
     cfg['ack_ids'] = {int(a['id']) for a in cfg.get('acknowledgers', [])}
     return cfg
@@ -148,15 +155,6 @@ def diff(gitdir, base, head, *flags, timeout=180):
 # The inspection itself: pure functions of two commits in a local git folder
 # ---------------------------------------------------------------------------------------------------------------
 
-@dataclass
-class Finding:
-    kind: str        # 'protected path' | 'file kind' | 'binary' | 'rule' | 'limit'
-    label: str       # what it is about (rule name, path label)
-    path: str = ''
-    line: int = 0
-    text: str = ''
-
-
 def changed_paths(gitdir, base, head):
     """[(status, old_mode, new_mode, path)] for every path the pull request touches. Renames are shown as a delete
     and an add (--no-renames), so a file moved into place is read in full, like a new file."""
@@ -213,68 +211,64 @@ def added_lines(patch):
     return out
 
 
-def match_rules(lines, rules, workdir):
-    """Run every rule over the added lines with GNU grep -E -i. Returns [(rule name, index into lines)]."""
-    if not lines:
-        return []
-    # One added line per line of the file. A lone carriage return or a NUL inside a line stays inside it (-a).
-    src = os.path.join(workdir, 'added.txt')
-    with open(src, 'wb') as f:
-        for _, _, text in lines:
-            f.write(text.replace(b'\n', b' ') + b'\n')
-    env = dict(tool_env(), LC_ALL='C')
-    hits = []
-    for name, pat in rules:
-        try:
-            r = subprocess.run(['grep', '-n', '-a', '-E', '-i', '-e', pat, '--', src], env=env, capture_output=True, timeout=120)
-        except subprocess.TimeoutExpired:
-            raise InspectionError(f"rule '{name}' timed out")
-        if r.returncode == 1:
-            continue
-        if r.returncode != 0:
-            raise InspectionError(f"rule '{name}' could not run: " + r.stderr.decode('utf-8', 'replace').strip()[:200])
-        for row in r.stdout.split(b'\n'):
-            n, sep, _ = row.partition(b':')
-            if sep and n.isdigit():
-                hits.append((name, int(n) - 1))
-    return hits
-
-
 def inspect_commits(gitdir, base, head, cfg, workdir):
-    """Everything in `head` that is not in `base`, judged against the rules. Returns a list of Finding."""
+    """Everything in `head` that is not in `base`, judged by gate/analyze.py. Returns (findings, stats). Every added line
+    is read; a change too large to read is reported as 'incomplete', never as clean."""
+    policy = cfg['policy']
     findings = []
+    stats = {'files': 0, 'added_lines': 0, 'patch_bytes': 0, 'vendored_files': 0, 'generated_files': 0}
     paths = changed_paths(gitdir, base, head)
+    stats['files'] = len(paths)
     if len(paths) > cfg['max_changed_paths']:
-        return [Finding('limit', f"{len(paths)} files changed: too many to inspect automatically")]
+        return [Finding('limit', f"{len(paths)} files changed: too many to inspect automatically", severity='critical', context='path')], stats
 
+    first_text = {}
     for status, old_mode, new_mode, path in paths:
+        low = path.lower()
+        lang, origin = analyze.path_info(path, policy)
+        if origin == 'vendored' and status != 'D':
+            stats['vendored_files'] += 1
+        elif origin == 'generated' and status != 'D':
+            stats['generated_files'] += 1
         for label, rx in cfg['protected']:
             if rx.search(path):
-                findings.append(Finding('protected path', label, path, text={'A': 'added', 'D': 'deleted', 'M': 'changed', 'T': 'changed kind'}.get(status, status)))
+                removal = status == 'D' and (low.startswith('.github/workflows/') or low.endswith('codeowners'))
+                findings.append(Finding('protected path', label, path, text={'A': 'added', 'D': 'deleted', 'M': 'changed', 'T': 'changed kind'}.get(status, status),
+                                        severity='high' if removal else 'review', context='path'))
                 break
         if new_mode == '120000':
-            findings.append(Finding('file kind', 'symbolic link', path))
+            findings.append(Finding('file kind', 'symbolic link', path, severity='review', context='path'))
         elif new_mode == '160000':
-            findings.append(Finding('file kind', 'link to another repository (submodule)', path))
+            findings.append(Finding('file kind', 'link to another repository (submodule)', path, severity='review', context='path'))
         elif new_mode == '100755' and old_mode != '100755':
-            findings.append(Finding('file kind', 'file made executable', path))
+            findings.append(Finding('file kind', 'file made executable', path, severity='review', context='path'))
         elif status == 'T':
-            findings.append(Finding('file kind', 'file changed kind', path))
+            findings.append(Finding('file kind', 'file changed kind', path, severity='review', context='path'))
 
     numstat = diff(gitdir, base, head, '--numstat', '-z')
     for row in numstat.split(b'\0'):
         if row.startswith(b'-\t-\t'):
-            findings.append(Finding('binary', 'binary file (cannot be read here)', row[4:].decode('utf-8', 'surrogateescape')))
+            p = row[4:].decode('utf-8', 'surrogateescape')
+            media = policy['image_font_media_rx'].search(p) is not None
+            findings.append(Finding('binary', 'binary media file' if media else 'binary file (cannot be read here)', p,
+                                    severity='info' if media else 'review', context='path'))
 
     patch = diff(gitdir, base, head, '--unified=0', timeout=300)
+    stats['patch_bytes'] = len(patch)
     if len(patch) > cfg['max_patch_bytes']:
-        findings.append(Finding('limit', f"the change is {len(patch) // 1000000} MB of text: too large to inspect automatically"))
-        return findings
+        findings.append(Finding('limit', f"the change is {len(patch) // 1000000} MB of text: too large to inspect automatically", severity='critical', context='path'))
+        return findings, stats
     lines = added_lines(patch)
-    for name, idx in match_rules(lines, cfg['rules'], workdir):
-        p, n, text = lines[idx]
-        findings.append(Finding('rule', name, p, n, text.decode('utf-8', 'replace')))
-    return findings
+    stats['added_lines'] = len(lines)
+    findings += analyze.analyze_added(lines, policy)
+    findings += analyze.dependency_findings(lines, policy)
+    # Third-party or generated content is not read line by line for ordinary patterns (see analyze.adjust), so a person is
+    # asked once, for the whole import, instead of 26,000 times.
+    if stats['vendored_files']:
+        n = sum(1 for p, _, _ in lines if analyze.path_info(p, policy)[1] == 'vendored')
+        findings.append(Finding('bulk import', 'third-party or minified files added or changed', f"{stats['vendored_files']} files, {n} lines",
+                                severity='review', context='path'))
+    return findings, stats
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -325,19 +319,33 @@ class GitHub:
         return self.request('POST', path, body=body)
 
 
-def acknowledged_by(gh, pr, cfg):
+def acknowledged_by(gh, pr, cfg, digest):
     """The login of an owner (config.json "acknowledgers", matched by numeric id) whose LATEST decisive review is an
-    approval of exactly this head commit, or None. A comment does not replace an approval; a later "changes
-    requested" or a dismissal does. The author cannot acknowledge their own pull request."""
+    approval of exactly this head commit whose text carries `gate-ack:<digest>`, or None. The digest names the exact set
+    of findings the owner was shown, so an approval of one thing is not an approval of another. A comment does not replace
+    an approval; a later "changes requested" or a dismissal withdraws it. The author cannot approve their own pull request."""
     head = pr['head']['sha']
+    want = ACK_TOKEN + digest
     last = {}
     for r in gh.pages(f"/pulls/{pr['number']}/reviews"):
         if r.get('user') and r.get('state') in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
             last[int(r['user']['id'])] = r
     for uid, r in last.items():
-        if uid in cfg['ack_ids'] and uid != int(pr['user']['id']) and r['state'] == 'APPROVED' and r.get('commit_id') == head:
+        if (uid in cfg['ack_ids'] and uid != int(pr['user']['id']) and r['state'] == 'APPROVED' and r.get('commit_id') == head
+                and want in (r.get('body') or '').split()):
             return r['user']['login']
     return None
+
+
+def make_ext(state, digest, login=''):
+    return '.'.join(['v2', STAMP, state, digest] + ([login] if login else []))
+
+
+def parse_ext(ext):
+    parts = (ext or '').split('.')
+    if len(parts) < 4 or parts[0] != 'v2':
+        return None
+    return {'stamp': parts[1], 'state': parts[2], 'digest': parts[3], 'login': '.'.join(parts[4:])}
 
 
 def our_check(gh, sha, cfg, app_id):
@@ -360,18 +368,35 @@ def open_pulls(gh):
     return [p for p in gh.pages('/pulls', state='open', sort='created', direction='asc') if targets_default_branch(p)]
 
 
+RETRY_ERROR_AFTER = 600        # seconds before a verdict of "could not finish" is tried again
+
+
 def needs_inspection(gh, pr, cfg, app_id):
-    """True when this head commit has no verdict yet, or its verdict depends on an acknowledgement that changed."""
+    """True when this head commit has no verdict yet, its verdict came from another engine or policy, its verdict was an
+    error that is old enough to retry, or its verdict depends on an approval that has since appeared or been withdrawn."""
     chk = our_check(gh, pr['head']['sha'], cfg, app_id)
     if chk is None or chk.get('status') != 'completed':
         return True
-    ext = chk.get('external_id') or ''
-    if ext == 'clean':
+    p = parse_ext(chk.get('external_id'))
+    if p is None or p['stamp'] != STAMP:
+        return True
+    state = p['state']
+    if state in ('clean', 'info', 'critical', 'incomplete'):
         return False
-    acked = acknowledged_by(gh, pr, cfg)
-    if ext.startswith('ack:'):
-        return acked is None                       # the approval was withdrawn: back to a failure
-    return acked is not None                       # findings or an error, and an owner has now approved this commit
+    if state == 'error':
+        return _age_utc(chk.get('completed_at')) > RETRY_ERROR_AFTER
+    acked = acknowledged_by(gh, pr, cfg, p['digest'])
+    if state == 'ack':
+        return acked is None                       # the approval was withdrawn, or it no longer matches
+    return acked is not None                       # failing, and an owner has now approved this exact set on this commit
+
+
+def _age_utc(ts):
+    import calendar
+    try:
+        return time.time() - calendar.timegm(time.strptime(ts, '%Y-%m-%dT%H:%M:%SZ'))
+    except (TypeError, ValueError):
+        return 10 ** 9
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -398,7 +423,9 @@ def fetch_and_inspect(gh, pr, cfg, workdir, remote=None):
     got = git(gitdir, 'rev-parse', '--verify', 'refs/pr/head^{commit}').decode().strip()
     if got != head:
         raise Stale(f'head is now {got[:12]}, not {head[:12]}')
-    return inspect_commits(gitdir, mb, head, cfg, workdir)
+    findings, stats = inspect_commits(gitdir, mb, head, cfg, workdir)
+    stats['merge_base'] = mb
+    return findings, stats
 
 
 def clip(s, n=160):
@@ -406,59 +433,131 @@ def clip(s, n=160):
     return s if len(s) <= n else s[:n - 1] + '…'
 
 
-def report(findings, acked, head):
-    """(conclusion, external_id, title, summary markdown). Text from the pull request appears only inside code
-    blocks, clipped, with control characters and backticks removed."""
-    if not findings:
-        return 'success', 'clean', 'No flagged changes', f'Nothing in commit `{head[:12]}` matched the rules in getcadcraft/security-gate.'
-    groups = {}
-    for f in findings:
-        groups.setdefault((f.kind, f.label), []).append(f)
+SEV_TITLE = {'critical': 'Critical', 'high': 'High', 'review': 'Review required', 'info': 'Informational'}
+
+
+def clip_path(p):
+    return clip(p, 110)
+
+
+def render_groups(groups, severity, limit):
     out = []
-    for (kind, label), fs in groups.items():
-        out.append(f'**{kind}: {label}** ({len(fs)})')
-        body = []
-        for f in fs[:20]:
-            where = clip(f.path, 120) + (f':{f.line}' if f.line else '')
-            body.append('    ' + where + (('  ' + clip(f.text)) if f.text else ''))
-        if len(fs) > 20:
-            body.append(f'    … and {len(fs) - 20} more')
-        out.append('\n'.join(body))
-    listing = '\n\n'.join(out)
-    if len(listing) > 55000:
-        listing = listing[:55000] + '\n\n(list cut short)'
-    n = len(findings)
-    if acked:
-        return ('success', 'ack:' + acked, f'{n} flagged change(s), read and approved by @{acked}',
-                f'@{acked} approved commit `{head[:12]}` after these were flagged. A new commit needs a new inspection and a new approval.\n\n' + listing)
-    return ('failure', 'findings', f'{n} flagged change(s): a person must read this',
-            f'Commit `{head[:12]}` adds or changes things the rules in getcadcraft/security-gate do not let through unread. '
-            'Reword what is harmless (for example a comment that names a link), or an owner listed in `gate/config.json` there '
-            'approves this exact commit in a review, which turns this check green for this commit only.\n\n' + listing)
+    mine = [g for g in groups if g['severity'] == severity]
+    if not mine:
+        return out
+    out.append(f"### {SEV_TITLE[severity]} ({sum(g['count'] for g in mine)} matches, {len(mine)} distinct)")
+    for g in mine[:limit]:
+        files = len(g['files'])
+        where = ', '.join(f"{clip_path(p)}:{n}" if n else clip_path(p) for p, n in g['samples'])
+        more = '' if g['count'] <= len(g['samples']) else f" … {g['count']} matches in {files} file(s)"
+        tag = g['label'] + (f" ({g['context']}" + (f", {g['origin']}" if g['origin'] else '') + ')' if g['kind'] == 'rule' else '')
+        out.append(f"- **{tag}** {('`' + clip(g['text'], 140) + '`') if g['text'] and g['kind'] == 'rule' else clip(g['text'], 80)}  \n  {where}{more}")
+    if len(mine) > limit:
+        out.append(f"- … and {len(mine) - limit} more distinct items of this severity (all are counted in the digest)")
+    return out
+
+
+def audit_record(repo, number, head, base_ref, stats, findings, digest_, conclusion, state, policy, started):
+    counts = {s: sum(1 for f in findings if f.severity == s) for s in analyze.SEVERITIES}
+    return {
+        'engine_version': analyze.ENGINE_VERSION, 'policy_version': policy['policy_version'], 'policy_digest': policy['digest'],
+        'gate_commit': os.environ.get('GITHUB_SHA', 'local'), 'gate_run': os.environ.get('GITHUB_RUN_ID', ''),
+        'repository': repo, 'pull_request': number, 'head_sha': head, 'merge_base_sha': stats.get('merge_base', ''), 'base_ref': base_ref,
+        'files_changed': stats.get('files'), 'added_lines': stats.get('added_lines'), 'patch_bytes': stats.get('patch_bytes'),
+        'findings_by_severity': counts, 'findings_digest': digest_, 'state': state, 'conclusion': conclusion,
+        'started': started, 'finished': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    }
+
+
+def report(findings, acked, head, stats=None, ctx=None):
+    """(conclusion, external_id, title, summary markdown, audit dict). Text from the pull request appears only inside
+    code spans, clipped, with control characters and backticks removed.
+
+    clean / only informational  -> success
+    critical or incomplete      -> failure, and no approval clears it (remove the cause)
+    high or review required     -> failure until an owner approves this exact commit AND names this exact digest"""
+    ctx = ctx or {}
+    policy = ctx.get('policy') or analyze.load_policy()
+    stats = stats or {}
+    dg = analyze.digest(findings)
+    w = analyze.worst(findings)
+    sev = analyze.SEVERITIES[w] if findings else 'none'
+    counts = {s: sum(1 for f in findings if f.severity == s) for s in analyze.SEVERITIES}
+    incomplete = any(f.kind == 'limit' for f in findings)
+    groups = analyze.aggregate(findings)
+    body = []
+    for s_ in ('critical', 'high', 'review'):
+        body += render_groups(groups, s_, 25)
+    info_groups = [g for g in groups if g['severity'] == 'info']
+    if info_groups:
+        body.append(f"### Informational ({counts['info']} matches, {len(info_groups)} distinct) - these do not block")
+        for g in info_groups[:8]:
+            body.append(f"- {g['label']} ({g['context']}{', ' + g['origin'] if g['origin'] else ''}) x{g['count']} in {len(g['files'])} file(s): `{clip(g['text'], 100)}`")
+        if len(info_groups) > 8:
+            body.append(f"- … and {len(info_groups) - 8} more informational groups")
+    listing = '\n'.join(body)
+    if len(listing) > 52000:
+        listing = listing[:52000] + '\n\n(list cut short; the digest above still covers every finding)'
+    short = f"Commit `{head[:12]}`, engine {analyze.ENGINE_VERSION}, policy {policy['policy_version']}, digest `{dg}`."
+    state, conclusion = 'clean', 'success'
+    if not findings:
+        title, summary = 'No flagged changes', f'Nothing in {short[0].lower() + short[1:]}'
+    elif w == 0:
+        state, title = 'info', f"Informational only ({counts['info']})"
+        summary = f'{short}\n\nNothing here needs a person. These are listed so the record is complete.\n\n{listing}'
+    elif incomplete or w == analyze.RANK['critical']:
+        state, conclusion = ('incomplete' if incomplete else 'critical'), 'failure'
+        title = ('Inspection incomplete: ' if incomplete else 'Critical: ') + f"{counts['critical']} item(s) that no approval clears"
+        summary = (f'{short}\n\nThis cannot be approved from a review. Remove the cause (or, for an owner who means it, merge with the repository ruleset\'s own '
+                   f'bypass, which is outside this gate and is recorded by GitHub).\n\n{listing}')
+    elif acked:
+        state = 'ack'
+        title = f"{counts['high']} high, {counts['review']} review items, approved by @{acked}"
+        summary = (f'{short}\n\n@{acked} approved this commit and named this digest. A new commit, a different set of findings, or a new engine or policy '
+                   f'needs a new inspection and a new approval.\n\n{listing}')
+    else:
+        state, conclusion = 'review', 'failure'
+        title = f"{SEV_TITLE['high' if counts['high'] else 'review']}: {counts['high']} high, {counts['review']} review required"
+        summary = (f'{short}\n\nA person must read this. To approve: an owner listed in `gate/config.json` (not the author) submits an **Approve** review on '
+                   f'this exact commit whose text contains `{ACK_TOKEN}{dg}`. The approval is void for any other commit or any other set of findings.\n\n{listing}')
+    ext = make_ext(state, dg, acked or '') if state == 'ack' else make_ext(state, dg)
+    audit = audit_record(ctx.get('repo', ''), ctx.get('number', 0), head, ctx.get('base_ref', ''), stats, findings, dg, conclusion, state, policy, ctx.get('started', ''))
+    return conclusion, ext, title, summary, audit
 
 
 def inspect_pull(gh, number, cfg, post, remote=None, any_state=False):
-    """Inspect one pull request and hand the verdict to post(head_sha, conclusion, external_id, title, summary).
-    Any failure to finish is posted as a failure on the head commit: the gate fails closed."""
+    """Inspect one pull request and hand the verdict to post(head_sha, conclusion, external_id, title, summary, audit).
+    Any failure to finish is posted as a failure on the head commit: the gate fails closed. The verdict is only posted
+    when the pull request still has the head commit that was inspected."""
+    started = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     pr = gh.get(f'/pulls/{int(number)}')
     head = pr['head']['sha']
     if pr.get('state') != 'open' and not any_state:
         return 'skipped (not open)'
     if not targets_default_branch(pr):
         return 'skipped (not against the default branch)'
+    ctx = {'repo': gh.repo, 'number': int(number), 'base_ref': pr['base']['ref'], 'started': started, 'policy': cfg['policy']}
     workdir = tempfile.mkdtemp(prefix='inspect-')
     try:
         try:
-            findings = fetch_and_inspect(gh, pr, cfg, workdir, remote)
-            acked = acknowledged_by(gh, pr, cfg) if findings else None
-            conclusion, ext, title, summary = report(findings, acked, head)
+            findings, stats = fetch_and_inspect(gh, pr, cfg, workdir, remote)
+            digest_ = analyze.digest(findings)
+            acked = acknowledged_by(gh, pr, cfg, digest_) if findings else None
+            conclusion, ext, title, summary, audit = report(findings, acked, head, stats, ctx)
         except Stale as e:
             return f'skipped ({e})'
         except InspectionError as e:
-            conclusion, ext, title = 'failure', 'error', 'The inspection could not finish'
-            summary = f'Commit `{head[:12]}` was not inspected: {clip(str(e), 300)}\n\nThis counts as a failure. It is tried again when a new commit arrives or the workflow is run by hand.'
+            conclusion, title = 'failure', 'The inspection could not finish'
+            ext = make_ext('error', '0' * 16)
+            summary = f'Commit `{head[:12]}` was not inspected: {clip(str(e), 300)}\n\nThis counts as a failure. It is tried again by the next sweep, or run it by hand.'
+            audit = audit_record(gh.repo, int(number), head, pr['base']['ref'], {}, [], '0' * 16, conclusion, 'error', cfg['policy'], started)
         assert conclusion in CONCLUSIONS
-        post(head, conclusion, ext, title, summary)
+        # The pull request may have moved while it was being read: a verdict is posted only for the commit that was read,
+        # and only if that is still the head (a newer head gets its own inspection).
+        again = gh.get(f'/pulls/{int(number)}')
+        if again['head']['sha'] != head and not any_state:
+            return f"skipped (head moved from {head[:12]} to {again['head']['sha'][:12]} during the inspection)"
+        post(head, conclusion, ext, title, summary, audit)
         return f'{conclusion} ({title})'
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -507,9 +606,12 @@ def cmd_find(args):
 
 
 def poster(gh, cfg):
-    def post(head, conclusion, ext, title, summary):
+    def post(head, conclusion, ext, title, summary, audit=None):
+        out = {'title': title[:250], 'summary': summary[:65000]}
+        if audit:
+            out['text'] = 'Audit record (machine readable)\n\n```json\n' + json.dumps(audit, indent=2, sort_keys=True) + '\n```\n'
         gh.post('/check-runs', {'name': cfg['check_name'], 'head_sha': head, 'status': 'completed', 'conclusion': conclusion,
-                                'external_id': ext, 'output': {'title': title, 'summary': summary}})
+                                'external_id': ext, 'output': out})
     return post
 
 
@@ -541,7 +643,7 @@ def cmd_run(args):
             try:                                   # the fail-closed verdict, posted from here if the child could not
                 gh = github_for(cfg, name)
                 pr = gh.get(f'/pulls/{n}')
-                poster(gh, cfg)(pr['head']['sha'], 'failure', 'error', 'The inspection could not finish',
+                poster(gh, cfg)(pr['head']['sha'], 'failure', make_ext('error', '0' * 16), 'The inspection could not finish',
                                 'The inspection of this commit ran out of time or stopped. This counts as a failure.')
                 print(f'{name}#{n}: failure (timed out or stopped)')
             except InspectionError as e:
@@ -560,8 +662,10 @@ def cmd_dry_run(args):
     cfg = load_config()
     gh = github_for(cfg, args.repo)
 
-    def show(head, conclusion, ext, title, summary):
+    def show(head, conclusion, ext, title, summary, audit=None):
         print(f'head {head}\nconclusion {conclusion}  [{ext}]\n{title}\n\n{summary}')
+        if audit:
+            print('\naudit ' + json.dumps(audit, sort_keys=True))
 
     quiet_log()
     print(f'{args.repo}#{args.pr}: ' + inspect_pull(gh, args.pr, for_repo(cfg, args.repo), show, any_state=args.any_state))

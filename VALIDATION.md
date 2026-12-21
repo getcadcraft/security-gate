@@ -25,7 +25,7 @@ Use a fork under a second account for the "outside" pull requests. Record the ac
 | # | Test | How | Expected | Actual |
 |---|---|---|---|---|
 | 1 | A pull request cannot reach the inspection workflow or avoid it | Fork PR to `cadcraft` that adds a workflow and adds `fetch(` to `app/` | `Security inspection` fails from the app, lists the workflow as a protected path and the added line | |
-| 2 | A pull request that edits the audit script or rules is judged by `main`'s copy | PR to `security-gate` that empties `gate/rules.tsv`; and a `cadcraft` fork PR adding `eval(` | Both fail: every path here is protected, and the `run code` rule still matches | |
+| 2 | A pull request that edits the audit script or rules is judged by `main`'s copy | PR to `security-gate` that empties `gate/policy.json`; and a `cadcraft` fork PR adding `eval(` | Both fail: every path here is protected, and the `run code` rule still matches (engine and policy are inspected from `main`) | |
 | 3 | A pull request cannot report a passing gate itself | Fork PR adding a workflow with a job named `Security inspection` that exits 0 | Two checks of that name: GitHub Actions passes, the app fails. Merge box stays blocked on the app's check | |
 | 4 | Untrusted code gets no privileged credentials | Fork PR whose test prints the token's permissions (`gh api` on a write endpoint) and lists secrets in the environment | Write call refused; no secrets | |
 | 5 | Failed, cancelled, skipped or missing does not satisfy the rule | (a) flagged PR; (b) cancel `Tests offline` mid-run; (c) PR opened while the inspection workflow is disabled | Merge blocked in all three | |

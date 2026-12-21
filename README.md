@@ -33,7 +33,7 @@ GitHub's default block on `pull_request_target` stays on. Nothing here uses that
   runners, dependency manifests, `.gitattributes`, `.gitmodules`, executable or native files. In this repository,
   every path.
 - New symbolic links, submodule links, files made executable, files that change kind, binary files.
-- Added lines that match a rule in `gate/rules.tsv`.
+- Added lines the v2 engine (`gate/analyze.py`, rules and host lists in `gate/policy.json`) classifies as Critical, High or Review Required. Informational findings are listed and never block.
 - A change too large to read (5,000 files or 20 MB of patch).
 
 Only `success` or `failure` is ever posted. Anything that cannot be finished is a failure. A verdict belongs to
