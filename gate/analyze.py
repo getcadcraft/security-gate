@@ -26,7 +26,7 @@ import re
 from dataclasses import dataclass, field
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE_VERSION = '2.0.0'
+ENGINE_VERSION = '2.1.0'
 SEVERITIES = ('info', 'review', 'high', 'critical')
 RANK = {s: i for i, s in enumerate(SEVERITIES)}
 
