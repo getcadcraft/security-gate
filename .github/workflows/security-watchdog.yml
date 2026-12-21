@@ -1,0 +1,38 @@
+# Security watchdog: tells a person when the gate is behind (README.md, "Reliability").
+#
+# Every half hour it checks that a complete sweep of "Security inspection" has finished recently and that no open pull
+# request has been waiting for a verdict too long. If not, it opens (or updates) one issue in this repository; when things
+# are right again it closes it. It reads public data only and holds no credential of the security-gate app: it cannot
+# post a verdict, and a pull request has no way to start it.
+name: Security watchdog
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Check the sweep and the waiting pull requests
+    if: github.ref == 'refs/heads/main' && vars.SECURITY_GATE_APP_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SECURITY_GATE_APP_ID: ${{ vars.SECURITY_GATE_APP_ID }}
+        run: python3 gate/watchdog.py

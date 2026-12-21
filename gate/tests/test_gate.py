@@ -16,12 +16,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEC = os.path.dirname(HERE)
 ROOT = os.path.dirname(SEC)
 sys.path.insert(0, SEC)
 import pr_inspect as gate  # noqa: E402
+import watchdog  # noqa: E402
 
 OWNER = {'login': 'ddgconsultant', 'id': 508228}
 AUTHOR = {'login': 'someone', 'id': 42}
@@ -600,6 +602,211 @@ class Verdict(unittest.TestCase):
         self.assertLess(len(gate.report(many, None, H1)[3]), 60000)
 
 
+class Reliability(unittest.TestCase):
+    def setUp(self):
+        self.cfg = gate.load_config()
+        self.gh = FakeGitHub()
+        self.gh.posts = []
+        self.gh.post = lambda path, body: self.gh.posts.append((path, body))
+        self.env = mock.patch.dict(os.environ, {'SECURITY_GATE_APP_ID': str(APP_ID)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def post(self, ext=None, conclusion='success'):
+        ext = ext or gate.make_ext('clean', DG)
+        return gate.poster(self.gh, self.cfg)(H1, conclusion, ext, 't', 's', None)
+
+    def test_a_verdict_is_posted_once_when_two_runs_overlap(self):
+        self.assertEqual(self.post(), 'posted')
+        self.gh.checks[H1] = [check(APP_ID, gate.make_ext('clean', DG), conclusion='success')]      # the other run got there first
+        self.assertEqual(self.post(), 'already recorded')
+        self.assertEqual(len(self.gh.posts), 1)
+
+    def test_a_different_verdict_is_still_posted(self):
+        self.gh.checks[H1] = [check(APP_ID, gate.make_ext('clean', DG), conclusion='success')]
+        self.assertEqual(self.post(gate.make_ext('review', DG), 'failure'), 'posted')
+        self.assertEqual(self.post(gate.make_ext('clean', '0' * 16), 'success'), 'posted')
+
+    def test_a_look_alike_check_from_another_app_cannot_stop_the_verdict(self):
+        self.gh.checks[H1] = [check(15368, gate.make_ext('clean', DG), conclusion='success')]       # created by a pull request's own workflow
+        self.assertEqual(self.post(), 'posted')
+
+    def test_no_app_id_means_no_skipping(self):
+        with mock.patch.dict(os.environ, {'SECURITY_GATE_APP_ID': ''}):
+            self.gh.checks[H1] = [check(APP_ID, gate.make_ext('clean', DG), conclusion='success')]
+            self.assertEqual(self.post(), 'posted')
+
+    def test_a_crashed_inspection_is_tried_twice_then_fails_closed(self):
+        calls, posted = [], []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd[-3:])
+            return mock.Mock(returncode=1, stdout='boom\n')
+        fake_gh = mock.Mock()
+        fake_gh.get.return_value = {'head': {'sha': H1}}
+        with mock.patch.object(gate.subprocess, 'run', fake_run), mock.patch.object(gate, 'RETRY_PAUSE', 0), \
+                mock.patch.object(gate, 'github_for', return_value=fake_gh), \
+                mock.patch.object(gate, 'poster', return_value=lambda *a, **k: posted.append(a)), \
+                mock.patch.dict(os.environ, {'GH_TOKEN': 'x'}):
+            rc = gate.cmd_run(mock.Mock(prs='[["cadcraft", 5]]'))
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(posted[0][1], 'failure')
+        self.assertEqual(gate.parse_ext(posted[0][2])['state'], 'error')
+
+    def test_a_timeout_is_not_retried_and_fails_closed(self):
+        calls, posted = [], []
+
+        def fake_run(cmd, **kw):
+            calls.append(1)
+            raise gate.subprocess.TimeoutExpired(cmd, 1)
+        fake_gh = mock.Mock()
+        fake_gh.get.return_value = {'head': {'sha': H1}}
+        with mock.patch.object(gate.subprocess, 'run', fake_run), mock.patch.object(gate, 'github_for', return_value=fake_gh), \
+                mock.patch.object(gate, 'poster', return_value=lambda *a, **k: posted.append(a)), mock.patch.dict(os.environ, {'GH_TOKEN': 'x'}):
+            self.assertEqual(gate.cmd_run(mock.Mock(prs='[["cadcraft", 5]]')), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(posted[0][1], 'failure')
+
+    def test_results_and_queue_are_written_to_the_run_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'summary.md')
+            with mock.patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': path}):
+                gate.write_summary('## Queue\n\n1 to inspect')
+                gate.write_summary('## Results')
+            text = read(path)
+        self.assertIn('## Queue', text)
+        self.assertIn('## Results', text)
+
+
+class ApiRetry(unittest.TestCase):
+    def call(self, outcomes):
+        seq = list(outcomes)
+
+        def fake(req, timeout=0):
+            o = seq.pop(0)
+            if isinstance(o, Exception):
+                raise o
+            return mock.MagicMock(__enter__=lambda s: mock.Mock(read=lambda: o))
+        with mock.patch.object(gate.urllib.request, 'urlopen', fake), mock.patch.object(gate.time, 'sleep') as sl:
+            try:
+                return gate.GitHub('o/n', 't').get('/x'), len(outcomes) - len(seq), sl.call_count
+            except gate.InspectionError as e:
+                return str(e), len(outcomes) - len(seq), sl.call_count
+
+    def http(self, code, retry_after=None):
+        h = {'Retry-After': retry_after} if retry_after else {}
+        return gate.urllib.error.HTTPError('u', code, 'm', h, None)
+
+    def test_a_server_error_is_retried_until_it_answers(self):
+        self.assertEqual(self.call([self.http(502), self.http(503), b'{"a": 1}']), ({'a': 1}, 3, 2))
+
+    def test_a_dropped_connection_is_retried(self):
+        self.assertEqual(self.call([gate.urllib.error.URLError('reset'), b'{"a": 2}'])[0], {'a': 2})
+
+    def test_it_gives_up_after_the_limit_and_says_so(self):
+        msg, tries, _ = self.call([self.http(500)] * 4)
+        self.assertEqual(tries, 4)
+        self.assertIn('500', msg)
+
+    def test_a_client_error_is_final(self):
+        for code in (401, 403, 404, 422):
+            msg, tries, _ = self.call([self.http(code), b'{}'])
+            self.assertEqual(tries, 1, code)
+            self.assertIn(str(code), msg)
+
+    def test_a_rate_limit_waits_as_told(self):
+        with mock.patch.object(gate.time, 'sleep') as sl:
+            seq = [self.http(429, '7'), b'{"ok": 1}']
+
+            def fake(req, timeout=0):
+                o = seq.pop(0)
+                if isinstance(o, Exception):
+                    raise o
+                return mock.MagicMock(__enter__=lambda s: mock.Mock(read=lambda: o))
+            with mock.patch.object(gate.urllib.request, 'urlopen', fake):
+                self.assertEqual(gate.GitHub('o/n', 't').get('/x'), {'ok': 1})
+            self.assertGreaterEqual(sl.call_args[0][0], 7)
+
+
+class Watchdog(unittest.TestCase):
+    def run_(self, title, updated, conclusion='success', rid=1):
+        return {'id': rid, 'display_title': title, 'conclusion': conclusion, 'updated_at': updated}
+
+    def fake_self(self, runs=(), issues=()):
+        f = mock.Mock()
+        f.issues = [dict(i) for i in issues]
+        f.calls = []
+        f.get.side_effect = lambda path, **kw: {'workflow_runs': list(runs)} if '/runs' in path else f.issues
+        f.post.side_effect = lambda path, body: f.calls.append(('POST', path, body))
+        f.patch.side_effect = lambda path, body: f.calls.append(('PATCH', path, body))
+        return f
+
+    def test_only_a_complete_sweep_is_a_heartbeat(self):
+        self.assertTrue(watchdog.is_full_sweep({'display_title': 'sweep (scheduled)'}))
+        self.assertTrue(watchdog.is_full_sweep({'display_title': 'sweep (all/all)'}))
+        self.assertFalse(watchdog.is_full_sweep({'display_title': 'sweep (cadcraft/63)'}))
+        self.assertFalse(watchdog.is_full_sweep({'display_title': 'sweep (cadcraft/all)'}))
+        self.assertFalse(watchdog.is_full_sweep({'display_title': 'Security inspection'}))
+
+    def test_last_sweep_ignores_single_pull_request_runs_and_failures(self):
+        now = watchdog._ts('2026-12-21T12:00:00Z')
+        f = self.fake_self(runs=[self.run_('sweep (cadcraft/5)', '2026-12-21T11:59:00Z', rid=9),
+                                 self.run_('sweep (scheduled)', '2026-12-21T11:58:00Z', 'failure', 8),
+                                 self.run_('sweep (scheduled)', '2026-12-21T11:40:00Z', rid=7),
+                                 self.run_('sweep (scheduled)', '2026-12-21T11:20:00Z', rid=6)])
+        age, rid = watchdog.last_sweep(f, now)
+        self.assertEqual((age, rid), (20 * 60, 7))
+        self.assertEqual(watchdog.last_sweep(self.fake_self(runs=[]), now), (None, None))
+
+    def test_assess(self):
+        self.assertEqual(watchdog.assess(300, [], []), ([], True))
+        self.assertFalse(watchdog.assess(None, [], [])[1])
+        self.assertFalse(watchdog.assess(watchdog.MAX_SWEEP_MINUTES * 60 + 1, [], [])[1])
+        probs, ok = watchdog.assess(60, [('cadcraft', 5, 90)], ['ports'])
+        self.assertFalse(ok)
+        self.assertEqual(len(probs), 2)
+        self.assertTrue(any('cadcraft#5' in p for p in probs))
+
+    def test_the_alert_is_opened_once_updated_when_it_changes_and_closed_on_recovery(self):
+        problems = ['The last complete sweep finished 70 minutes ago (limit 45).']
+        f = self.fake_self()
+        self.assertEqual(watchdog.reconcile(f, problems, 4200, 7, '2026-12-21T12:00:00Z'), 'opened')
+        self.assertEqual(f.calls[0][0:2], ('POST', '/issues'))
+        body = f.calls[0][2]['body']
+        issue = {'number': 3, 'title': watchdog.TITLE, 'body': body, 'user': {'login': watchdog.BOT}}
+        f2 = self.fake_self(issues=[issue])
+        self.assertEqual(watchdog.reconcile(f2, problems, 4200, 7, '2026-12-21T12:30:00Z'), 'unchanged')      # only the time differs
+        self.assertEqual(f2.calls, [])
+        self.assertEqual(watchdog.reconcile(f2, problems + ['cadcraft#5 has needed a verdict for 40 minutes (limit 30).'], 4200, 7, 'x'), 'updated')
+        f3 = self.fake_self(issues=[issue])
+        self.assertEqual(watchdog.reconcile(f3, [], 100, 8, '2026-12-21T13:00:00Z'), 'closed')
+        self.assertEqual([c[0] for c in f3.calls], ['POST', 'PATCH'])
+        self.assertEqual(f3.calls[1][2]['state'], 'closed')
+        self.assertEqual(watchdog.reconcile(self.fake_self(), [], 100, 8, 'x'), 'ok')
+
+    def test_an_issue_someone_else_opened_with_the_same_title_is_left_alone(self):
+        other = {'number': 4, 'title': watchdog.TITLE, 'body': 'hi', 'user': {'login': 'someone'}}
+        f = self.fake_self(issues=[other])
+        self.assertIsNone(watchdog.find_issue(f))
+        self.assertEqual(watchdog.reconcile(f, ['late'], 1, 1, 'x'), 'opened')
+        pr_like = dict(other, user={'login': watchdog.BOT}, pull_request={})
+        self.assertIsNone(watchdog.find_issue(self.fake_self(issues=[pr_like])))
+
+    def test_waiting_pull_requests_are_found_only_after_the_limit(self):
+        now = watchdog._ts('2026-12-21T12:00:00Z')
+        cfg = dict(gate.load_config(), repositories=['cadcraft'])
+        old = {'number': 5, 'created_at': '2026-12-21T09:00:00Z', 'updated_at': '2026-12-21T10:00:00Z'}
+        new = {'number': 6, 'created_at': '2026-12-21T11:55:00Z', 'updated_at': '2026-12-21T11:55:00Z'}
+        with mock.patch.object(gate, 'github_for', return_value=mock.Mock()), mock.patch.object(gate, 'open_pulls', return_value=[old, new]), \
+                mock.patch.object(gate, 'needs_inspection', return_value=True):
+            waiting, unlisted = watchdog.waiting_pulls(cfg, str(APP_ID), now)
+        self.assertEqual(waiting, [('cadcraft', 5, 120)])
+        self.assertEqual(unlisted, [])
+        with mock.patch.object(gate, 'github_for', side_effect=gate.InspectionError('x')):
+            self.assertEqual(watchdog.waiting_pulls(cfg, str(APP_ID), now), ([], ['cadcraft']))
+
+
 class Sweep(unittest.TestCase):
     def setUp(self):
         self.cfg = gate.load_config()
@@ -866,8 +1073,17 @@ class Files(unittest.TestCase):
             for m in re.finditer(r'(?m)^\s*-?\s*uses:\s*(\S+)', text):
                 self.assertRegex(m.group(1), r'^[\w.-]+/[\w./-]+@[0-9a-f]{40}$', f'{name}: {m.group(1)} is not pinned to a commit')
 
+    def test_watchdog_workflow_shape(self):
+        code = '\n'.join(l for l in self.workflows()['security-watchdog.yml'].split('\n') if not l.lstrip().startswith('#'))
+        for bad in ('pull_request', 'workflow_run', 'id-token', 'secrets.', 'actions/cache', 'download-artifact', 'checks: write', 'contents: write'):
+            self.assertNotIn(bad, code, bad)
+        self.assertRegex(code, r'(?m)^permissions:\s*\{\}\s*$')
+        self.assertIn('issues: write', code)
+        self.assertIn('schedule:', code)
+        self.assertRegex(code, r"if: github\.ref == 'refs/heads/main'")
+
     def test_trusted_workflow_shape(self):
-        self.assertEqual(list(self.workflows()), ['security-inspection.yml'])
+        self.assertEqual(sorted(self.workflows()), ['security-inspection.yml', 'security-watchdog.yml'])
         text = self.workflows()['security-inspection.yml']
         code = '\n'.join(l for l in text.split('\n') if not l.lstrip().startswith('#'))
         self.assertNotIn('pull_request', code)                                   # neither pull_request nor pull_request_target

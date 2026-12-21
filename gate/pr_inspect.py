@@ -292,14 +292,23 @@ class GitHub:
         data = json.dumps(body).encode() if body is not None else None
         if data:
             headers['Content-Type'] = 'application/json'
-        req = urllib.request.Request(url, data=data, method=method, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.loads(r.read().decode('utf-8') or 'null')
-        except urllib.error.HTTPError as e:
-            raise InspectionError(f'GitHub API {method} {path.split("?")[0]} answered {e.code}')
-        except (urllib.error.URLError, TimeoutError) as e:
-            raise InspectionError(f'GitHub API {method} {path} could not be reached')
+        last = None
+        for attempt in range(1, API_TRIES + 1):
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return json.loads(r.read().decode('utf-8') or 'null')
+            except urllib.error.HTTPError as e:
+                # 5xx, and 429 / secondary rate limits, are worth another try; any other answer is final
+                last = f'GitHub API {method} {path.split("?")[0]} answered {e.code}'
+                if not (e.code >= 500 or e.code == 429 or (e.code == 403 and e.headers.get('Retry-After'))):
+                    raise InspectionError(last)
+                wait = min(int(e.headers.get('Retry-After') or 0), 60) if e.code in (403, 429) else 0
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                last, wait = f'GitHub API {method} {path.split("?")[0]} could not be reached', 0
+            if attempt < API_TRIES:
+                time.sleep(max(wait, API_BACKOFF * attempt * attempt))
+        raise InspectionError(last)
 
     def get(self, path, **params):
         return self.request('GET', path, params or None)
@@ -317,6 +326,9 @@ class GitHub:
 
     def post(self, path, body):
         return self.request('POST', path, body=body)
+
+    def patch(self, path, body):
+        return self.request('PATCH', path, body=body)
 
 
 def acknowledged_by(gh, pr, cfg, digest):
@@ -368,6 +380,9 @@ def open_pulls(gh):
     return [p for p in gh.pages('/pulls', state='open', sort='created', direction='asc') if targets_default_branch(p)]
 
 
+API_TRIES = 4                  # tries for one GitHub API call (5xx, rate limit, no connection), with a growing pause
+API_BACKOFF = 2                # seconds; the pause before try n+1 is API_BACKOFF * n * n
+RETRY_PAUSE = 20                # seconds between the two tries of a pull request whose process crashed
 RETRY_ERROR_AFTER = 600        # seconds before a verdict of "could not finish" is tried again
 
 
@@ -582,19 +597,28 @@ def cmd_find(args):
     app_id = os.environ.get('SECURITY_GATE_APP_ID', '')
     if not app_id.isdigit():
         raise InspectionError('SECURITY_GATE_APP_ID is not set (repository variable: the numeric id of the security-gate app)')
-    want, failed = [], []
+    want, failed, seen = [], [], {}
+    started = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     for name in cfg['repositories']:
         if args.repo and name != args.repo:
             continue
         try:
             gh = github_for(cfg, name)
+            seen[name] = [0, 0]
             for pr in open_pulls(gh):
                 if args.pr and int(pr['number']) != args.pr:
                     continue
+                seen[name][0] += 1
                 if args.force or needs_inspection(gh, pr, cfg, app_id):
                     want.append([name, int(pr['number'])])
+                    seen[name][1] += 1
         except InspectionError as e:                # one repository that cannot be listed does not hide the others
             failed.append(f'{name}: {e}')
+    rows = ''.join(f'| {n} | {a} | {b} |\n' for n, (a, b) in seen.items() if a or b)
+    write_summary(f'## Queue\n\nSweep started {started} (engine {analyze.ENGINE_VERSION}, policy {analyze.load_policy()["policy_version"]}, stamp {STAMP}).\n\n'
+                  f'{len(seen)} repositories listed, {sum(a for a, _ in seen.values())} open pull requests against a default branch, '
+                  f'**{len(want)} to inspect**, {len(failed)} repositories that could not be listed.\n\n'
+                  + ('| Repository | Open | To inspect |\n|---|---|---|\n' + rows if rows else '') + ''.join(f'\n- could not list `{f.split(":")[0]}`' for f in failed))
     text = json.dumps(want)
     print(text)
     for f in failed:
@@ -605,13 +629,31 @@ def cmd_find(args):
     return 1 if failed else 0
 
 
+def write_summary(markdown):
+    """Append to the workflow run's summary page (queue and result visibility). Only the gate's own words and repository
+    names and numbers go here, never text taken from a pull request."""
+    path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if path:
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(markdown.rstrip('\n') + '\n')
+
+
 def poster(gh, cfg):
     def post(head, conclusion, ext, title, summary, audit=None):
+        # Two runs can overlap (a sweep and an event-driven run). If this app has already recorded this exact verdict on this
+        # exact commit, a second copy adds nothing. Only the app's own check counts, so nothing a pull request creates can
+        # stop a verdict from being posted.
+        app_id = os.environ.get('SECURITY_GATE_APP_ID', '')
+        if app_id.isdigit():
+            mine = our_check(gh, head, cfg, app_id)
+            if mine and mine.get('status') == 'completed' and mine.get('external_id') == ext and mine.get('conclusion') == conclusion:
+                return 'already recorded'
         out = {'title': title[:250], 'summary': summary[:65000]}
         if audit:
             out['text'] = 'Audit record (machine readable)\n\n```json\n' + json.dumps(audit, indent=2, sort_keys=True) + '\n```\n'
         gh.post('/check-runs', {'name': cfg['check_name'], 'head_sha': head, 'status': 'completed', 'conclusion': conclusion,
                                 'external_id': ext, 'output': out})
+        return 'posted'
     return post
 
 
@@ -631,13 +673,27 @@ def cmd_run(args):
         raise InspectionError('GH_TOKEN is not set (the security-gate app token)')
     quiet_log()
     failed = 0
+    rows = []
     for name, n in targets:
         # Each pull request in its own process with a time limit: one that cannot be inspected does not hold up the rest.
-        try:
-            r = subprocess.run([sys.executable, os.path.abspath(__file__), 'one', '--repo', name, '--pr', str(n)], timeout=cfg['per_pr_timeout_seconds'])
-            ok = r.returncode == 0
-        except subprocess.TimeoutExpired:
-            ok = False
+        # A process that crashes (a network error talking to GitHub, say) is tried once more before it is treated as failed.
+        ok, took, outcome = False, 0.0, 'timed out or stopped'
+        for attempt in (1, 2):
+            t0 = time.time()
+            try:
+                r = subprocess.run([sys.executable, os.path.abspath(__file__), 'one', '--repo', name, '--pr', str(n)], timeout=cfg['per_pr_timeout_seconds'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                sys.stdout.write(r.stdout)
+                sys.stdout.flush()
+                ok = r.returncode == 0
+                outcome = (r.stdout.strip().splitlines() or ['no output'])[-1].split(': ', 1)[-1][:80] if ok else 'crashed'
+            except subprocess.TimeoutExpired:
+                ok, outcome = False, 'timed out'
+            took += time.time() - t0
+            if ok or attempt == 2 or outcome == 'timed out':
+                break
+            time.sleep(RETRY_PAUSE)
+        rows.append(f'| {name}#{n} | {"ok" if ok else "FAILED"} | {took:.0f} s |')
         if not ok:
             failed += 1
             try:                                   # the fail-closed verdict, posted from here if the child could not
@@ -648,6 +704,8 @@ def cmd_run(args):
                 print(f'{name}#{n}: failure (timed out or stopped)')
             except InspectionError as e:
                 print(f'{name}#{n}: could not post a verdict: {e}')
+    write_summary('## Results\n\n' + f'{len(targets)} pull requests, {failed} that could not finish (each of those was given a failing verdict). '
+                  f'Finished {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}.\n\n| Pull request | Outcome | Time |\n|---|---|---|\n' + '\n'.join(rows))
     return 1 if failed else 0
 
 

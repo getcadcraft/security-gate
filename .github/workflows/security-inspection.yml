@@ -12,6 +12,9 @@
 # policy "security-gate-inspection-main"); there is no stored key.
 name: Security inspection
 
+# The run name is what gate/watchdog.py reads: only a complete sweep counts as the sweep's heartbeat.
+run-name: ${{ github.event_name == 'schedule' && 'sweep (scheduled)' || format('sweep ({0}/{1})', inputs.repo || 'all', inputs.pr || 'all') }}
+
 on:
   schedule:
     - cron: '4,14,24,34,44,54 * * * *'
@@ -33,8 +36,11 @@ on:
 
 permissions: {}
 
+# Runs for the same scope queue behind each other and never cancel a run in progress. (GitHub keeps only the newest
+# *waiting* run of a group, which is why a run for one pull request has a group of its own: the event-driven runs for
+# two different pull requests must not push each other out. The sweep covers whatever a dropped run left.)
 concurrency:
-  group: security-inspection
+  group: security-inspection-${{ inputs.repo || 'all' }}-${{ inputs.pr || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -91,4 +97,5 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PRS: ${{ needs.find.outputs.prs }}
+          SECURITY_GATE_APP_ID: ${{ vars.SECURITY_GATE_APP_ID }}      # so a verdict an overlapping run already recorded is not recorded twice
         run: python3 gate/pr_inspect.py run --prs "$PRS"
