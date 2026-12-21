@@ -89,3 +89,25 @@ Add a new public repository to `gate/config.json`, install the app on it, then d
 
 Per repository: restore the previous required checks in the ruleset. Here: disable the workflow. Organization:
 delete the trust policy, uninstall the app.
+
+## Reliability
+
+The sweep (every ten minutes) is the reconciliation: whatever an event missed, it finds. Around it:
+
+- **Events.** `receiver/` (see its README) turns pull request, review and push events into targeted runs within seconds. It only
+  starts the same keyless run; it cannot post a verdict. Setting it up needs an administrator (a host, a dispatch credential limited
+  to Actions on this repository, an organization webhook). Until then, the sweep alone applies.
+- **No double work.** Runs for one pull request queue behind each other and never cancel a run in progress. A verdict the app has
+  already recorded for the same commit is not recorded again, and only the app's own check counts for that, so a look-alike check
+  made by a pull request cannot suppress a verdict.
+- **Exact commit.** The head that was read is the head that is checked out of the pull request ref, and a verdict is posted only if
+  that is still the head afterwards. A newer head gets its own inspection.
+- **Fail closed.** Anything that cannot finish (timeout, crash, GitHub unreachable after four tries) posts a failing verdict
+  (`error`), retried by the next sweep after ten minutes. A crashed per-pull-request process is tried once more first.
+  A timeout is not retried in the same run.
+- **Visibility.** Each run's summary page lists the queue (repositories, open pull requests, how many to inspect and why a repository
+  could not be listed) and a result table with time per pull request. The run's name says whether it was a complete sweep.
+- **Watchdog.** `security-watchdog.yml` (every 30 minutes) opens one issue here if no complete sweep finished within 45 minutes or an
+  open pull request has needed a verdict for 30 minutes, and closes it when things are right. A failed watchdog run is itself reported
+  by GitHub's own failure e-mail. GitHub disables scheduled workflows after 60 days without repository activity; the issue is how you
+  would notice.
